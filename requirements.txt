@@ -1,4 +1,4 @@
-# 🫀 ECG Signal Anomaly & Arrhythmia Detection System
+# ECG SIGNAL ANOMALY DETECTION
 
 An interactive web-based dashboard built with Python and Streamlit that processes raw ECG signals from the **PhysioNet MIT-BIH Arrhythmia Database**, extracts R-R interval and QRS morphological features, and classifies cardiac arrhythmias using a **Random Forest Classifier**.
 
