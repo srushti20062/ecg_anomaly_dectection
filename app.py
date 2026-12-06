@@ -1,4 +1,5 @@
 ﻿import io
+import os
 import re
 import json
 import base64
@@ -15,6 +16,10 @@ import neurokit2 as nk
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import joblib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from math import gcd
+from scipy.signal import resample_poly, find_peaks
 from PIL import Image
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
@@ -30,7 +35,8 @@ BEAT_CLASSES = {
     'V': 'Premature Ventricular Contraction (PVC)',
     'A': 'Atrial Premature Beat (APB)',
     'L': 'Left Bundle Branch Block (LBBB)',
-    'R': 'Right Bundle Branch Block (RBBB)'
+    'R': 'Right Bundle Branch Block (RBBB)',
+    'P': 'Paced Beat (P)'
 }
 LABEL_TO_CODE = {v: k for k, v in BEAT_CLASSES.items()}
 NORMAL_LABEL = BEAT_CLASSES['N']
@@ -38,21 +44,34 @@ PVC_LABEL = BEAT_CLASSES['V']
 APB_LABEL = BEAT_CLASSES['A']
 LBBB_LABEL = BEAT_CLASSES['L']
 RBBB_LABEL = BEAT_CLASSES['R']
+PACED_LABEL = BEAT_CLASSES['P']
+
+# beat symbols used in the MIT-BIH annotation files -> the 6 classes used here
+SYMBOL_MAP = {'N': 'N', 'e': 'N', 'j': 'N', 'L': 'L', 'R': 'R', 'A': 'A', 'a': 'A', 'S': 'A', 'J': 'A', 'V': 'V', 'E': 'V', '/': 'P'}
+# every annotation that marks a heartbeat (keeps R-R intervals correct around unclassified beats)
+ALL_BEAT_SYMBOLS = set("NLRBAaJSVrFejnE/fQ?")
 
 COLOR_MAP = {
     'Normal Beat (N)': '#2ca02c',
     'Premature Ventricular Contraction (PVC)': '#d62728',
     'Atrial Premature Beat (APB)': '#ff7f0e',
     'Left Bundle Branch Block (LBBB)': '#9467bd',
-    'Right Bundle Branch Block (RBBB)': '#8c564b'
+    'Right Bundle Branch Block (RBBB)': '#8c564b',
+    'Paced Beat (P)': '#14b8a6'
 }
 
 FEATURE_NAMES = [
     "Pre-RR Interval (sec)",
     "Post-RR Interval (sec)",
-    "R-Peak Amplitude (mV)",
-    "QRS Peak-to-Peak Height (mV)",
-    "Beat Waveform Energy (Std Dev)"
+    "R-Peak Amplitude (relative)",
+    "QRS Peak-to-Peak Height (relative)",
+    "Beat Waveform Energy (relative std)",
+    "Pre-RR / Post-RR Ratio",
+    "Pre-RR vs Recent Average",
+    "Post-RR vs Recent Average",
+    "QRS Width (sec)",
+    "QRS Direction (up/down)",
+    "Waveform Shape (16 samples)"
 ]
 
 SEV_LABEL = {0: "NORMAL", 1: "MILD", 2: "MODERATE", 3: "HIGH"}
@@ -108,75 +127,236 @@ def generate_ecg_audio(r_peaks, y_pred, total_samples, ecg_fs=360, audio_fs=2205
 # ----------------------------------------------------------------------------
 # SIGNAL PROCESSING / FEATURES
 # ----------------------------------------------------------------------------
-@st.cache_data(show_spinner="Loading record from PhysioNet...")
-def extract_mitbih_features(record_id, max_samples=None):
+N_FEATURES = 26
+
+
+def fix_polarity(sig):
+    """Flip the trace if the main QRS deflection points downward (inverted lead)."""
+    sig = np.asarray(sig, dtype=float)
+    med = np.median(sig)
+    hi = np.percentile(sig, 99.5) - med
+    lo = med - np.percentile(sig, 0.5)
+    return -sig if lo > 1.3 * hi else sig
+
+
+def resample_to_360(raw, fs_in):
+    """Resample any sampling rate to 360 Hz so beat timing matches the training data."""
+    raw = np.asarray(raw, dtype=float)
+    fs_in = int(round(fs_in))
+    if fs_in == 360:
+        return raw
+    g = gcd(360, fs_in)
+    return resample_poly(raw, 360 // g, fs_in // g)
+
+
+def beat_feature_matrix(sig, peaks, fs):
+    """26 features per beat: 10 timing/shape numbers + 16 waveform samples.
+    Amplitudes are divided by the recording's own typical beat height, so the
+    result does not depend on units (mV, uV, ADC counts) or gain."""
+    sig = np.asarray(sig, dtype=float)
+    peaks = np.asarray(peaks, dtype=int)
+    w = int(0.2 * fs)
+    n = len(sig)
+    idx = [i for i in range(1, len(peaks) - 1) if peaks[i] - w >= 0 and peaks[i] + w < n]
+    if not idx:
+        return np.zeros((0, N_FEATURES)), []
+    rr = np.diff(peaks) / fs
+    base = float(np.median(sig))
+    segs = [sig[peaks[i] - w: peaks[i] + w + 1] for i in idx]
+    scale = float(np.median([np.ptp(sg) for sg in segs]))
+    if scale < 1e-9:
+        scale = 1.0
+    half = int(0.12 * fs)
+    rows = []
+    for i, seg in zip(idx, segs):
+        pre, post = rr[i - 1], rr[i]
+        local = float(np.mean(rr[max(0, i - 8): i]))
+        sc = seg - np.median(seg)
+        d = np.abs(sc)
+        lo_c, hi_c = max(0, w - half), min(len(d) - 1, w + half)
+        k = lo_c + int(np.argmax(d[lo_c: hi_c + 1]))
+        lft = rgt = k
+        if d[k] > 1e-9:
+            thr = 0.5 * d[k]
+            while lft > 0 and d[lft - 1] >= thr:
+                lft -= 1
+            while rgt < len(d) - 1 and d[rgt + 1] >= thr:
+                rgt += 1
+        shape = sc[np.linspace(0, len(sc) - 1, 16).astype(int)] / (d[k] + 1e-9)
+        rows.append([pre, post, (sig[peaks[i]] - base) / scale, np.ptp(seg) / scale, np.std(seg) / scale,
+                     pre / (post + 1e-6), pre / (local + 1e-6), post / (local + 1e-6),
+                     (rgt - lft) / fs, 1.0 if sc[k] >= 0 else -1.0] + list(shape))
+    return np.array(rows, dtype=float), idx
+
+
+def signal_quality(r_peaks, fs, X):
+    """Simple quality check: are the detected beats spaced like real heartbeats?"""
+    if len(r_peaks) < 3:
+        return "Poor", "Too few beats were detected to judge signal quality."
+    rr = np.diff(np.asarray(r_peaks)) / fs
+    ok = float(np.mean((rr > 0.3) & (rr < 2.0)))
+    if ok >= 0.95:
+        return "Good", None
+    if ok >= 0.85:
+        return "Fair", f"Signal quality is fair: {100 * (1 - ok):.0f}% of R-R intervals look implausible (possible noise or missed beats)."
+    return "Poor", f"Signal quality is poor: {100 * (1 - ok):.0f}% of R-R intervals look implausible. Noise or wrong sampling rate is likely - results are unreliable."
+
+
+def _extract_mitbih(record_id, max_samples=None):
     fs = 360
     rec = wfdb.rdrecord(record_id, pn_dir='mitdb', sampto=max_samples)
     ann = wfdb.rdann(record_id, 'atr', pn_dir='mitdb', sampto=max_samples)
-    cleaned_ecg = nk.ecg_clean(rec.p_signal[:, 0], sampling_rate=fs)
-    valid_idx = [i for i, sym in enumerate(ann.symbol) if sym in BEAT_CLASSES]
-    if len(valid_idx) >= 4:
-        r_peaks = ann.sample[valid_idx]
-        symbols = [ann.symbol[i] for i in valid_idx]
-        features, labels, valid_peaks = [], [], []
-        window = int(0.1 * fs)
-        for i in range(1, len(r_peaks) - 1):
-            pk = r_peaks[i]
-            if pk - window < 0 or pk + window >= len(cleaned_ecg): continue
-            beat_seg = cleaned_ecg[pk - window: pk + window]
-            features.append([(r_peaks[i] - r_peaks[i - 1]) / fs, (r_peaks[i + 1] - r_peaks[i]) / fs, cleaned_ecg[pk], np.ptp(beat_seg), np.std(beat_seg)])
-            labels.append(BEAT_CLASSES[symbols[i]])
-            valid_peaks.append(pk)
-        return cleaned_ecg, fs, np.array(valid_peaks), np.array(features), np.array(labels)
-    else:
-        _, valid_peaks, features = analyze_custom_signal(rec.p_signal[:, 0], fs=fs)
-        return cleaned_ecg, fs, valid_peaks, features, None
+    lead = rec.sig_name.index('MLII') if 'MLII' in rec.sig_name else 0
+    cleaned_ecg = fix_polarity(nk.ecg_clean(rec.p_signal[:, lead], sampling_rate=fs))
+    all_idx = [i for i, sym in enumerate(ann.symbol) if sym in ALL_BEAT_SYMBOLS]
+    peaks = np.asarray(ann.sample)[all_idx]
+    syms = [ann.symbol[i] for i in all_idx]
+    if sum(1 for sy in syms if sy in SYMBOL_MAP) >= 4:
+        X, idx = beat_feature_matrix(cleaned_ecg, peaks, fs)
+        keep = [j for j, i in enumerate(idx) if syms[i] in SYMBOL_MAP]
+        X = X[keep]
+        valid_peaks = peaks[np.array(idx, dtype=int)[keep]]
+        labels = np.array([BEAT_CLASSES[SYMBOL_MAP[syms[idx[j]]]] for j in keep])
+        return cleaned_ecg, fs, valid_peaks, X, labels
+    _, valid_peaks, X = analyze_custom_signal(rec.p_signal[:, lead], fs=fs)
+    return cleaned_ecg, fs, valid_peaks, X, None
+
+
+@st.cache_data(show_spinner="Loading record from PhysioNet...")
+def extract_mitbih_features(record_id, max_samples=None):
+    return _extract_mitbih(record_id, max_samples)
 
 
 def analyze_custom_signal(raw_signal, fs=360):
-    cleaned_ecg = nk.ecg_clean(raw_signal, sampling_rate=fs)
+    cleaned_ecg = fix_polarity(nk.ecg_clean(np.asarray(raw_signal, dtype=float), sampling_rate=fs))
     _, info = nk.ecg_peaks(cleaned_ecg, sampling_rate=fs)
-    r_peaks = info["ECG_R_Peaks"]
+    r_peaks = np.asarray(info["ECG_R_Peaks"], dtype=int)
+    X, idx = beat_feature_matrix(cleaned_ecg, r_peaks, fs)
+    valid_peaks = r_peaks[np.array(idx, dtype=int)] if len(idx) else np.array([], dtype=int)
+    return cleaned_ecg, valid_peaks, X
 
-    features, valid_peaks = [], []
-    window = int(0.1 * fs)
-    for i in range(1, len(r_peaks) - 1):
-        pk = r_peaks[i]
-        if pk - window < 0 or pk + window >= len(cleaned_ecg):
+
+def _grid_px_per_mm(rgb):
+    """Reads the pink/red ECG paper grid (1 mm small boxes) and returns pixels per mm, or None."""
+    pink = (rgb[:, :, 0] - rgb[:, :, 1]) > 18
+    if pink.mean() < 0.02:
+        return None
+    ests = []
+    for prof in (pink.mean(axis=0), pink.mean(axis=1)):
+        x = prof - prof.mean()
+        if np.allclose(x, 0):
             continue
-        pre_rr = (r_peaks[i] - r_peaks[i - 1]) / fs
-        post_rr = (r_peaks[i + 1] - r_peaks[i]) / fs
-        beat_seg = cleaned_ecg[pk - window: pk + window]
-        features.append([pre_rr, post_rr, cleaned_ecg[pk], np.ptp(beat_seg), np.std(beat_seg)])
-        valid_peaks.append(pk)
+        ac = np.correlate(x, x, "full")[len(x) - 1:]
+        ac = ac / ac[0]
+        pk, _ = find_peaks(ac[:min(len(ac) - 1, 150)], height=0.05)
+        pk = [q for q in pk if q >= 2]
+        if not pk:
+            continue
+        p = float(pk[0])
+        for k in range(2, 40):          # refine over many boxes for sub-pixel accuracy
+            c = k * p
+            lo, hi = int(round(c - 0.4 * p)), int(round(c + 0.4 * p)) + 1
+            if hi >= len(ac):
+                break
+            p = (lo + int(np.argmax(ac[lo:hi]))) / k
+        ests.append(p)
+    if not ests:
+        return None
+    p = float(np.median(ests))
+    return p if 2.0 <= p <= 100.0 else None
 
-    return cleaned_ecg, np.array(valid_peaks), np.array(features)
+
+def _ink_bands(ink, gap=3):
+    rows = ink.sum(axis=1) > 0
+    bands, start, last = [], None, None
+    for y, v in enumerate(rows):
+        if v:
+            if start is None:
+                start = y
+            last = y
+        elif start is not None and y - last > gap:
+            bands.append((start, last))
+            start = None
+    if start is not None:
+        bands.append((start, last))
+    return bands
 
 
-def digitize_ecg_image(uploaded_img, duration_sec=10, target_fs=360):
-    img = Image.open(uploaded_img).convert("L")
-    img_arr = np.array(img, dtype=float)
-    h, w = img_arr.shape
-    if (h / float(w)) > 0.35:
-        roi = img_arr[int(h * 0.36):int(h * 0.62), int(w * 0.10):int(w * 0.95)]
+def digitize_ecg_image(img_file, paper_speed=25, row_mode="Auto (bottom rhythm strip)", manual_rows=(60, 80),
+                       fallback_duration=10, target_fs=360):
+    """Turns an ECG picture into a signal. If the paper grid is visible, time is measured from the grid
+    (paper speed), so the heart rate no longer depends on a guessed duration."""
+    img = Image.open(img_file).convert("RGB")
+    rgb = np.array(img, dtype=float)
+    h, w, _ = rgb.shape
+    gray = rgb.mean(axis=2)
+    lo, med = float(np.percentile(gray, 1)), float(np.median(gray))
+    ink = gray < min(160.0, lo + 0.4 * (med - lo))
+    pxmm = _grid_px_per_mm(rgb)
+
+    # ---- choose the rows (the strip) to read
+    note_rows = "whole image"
+    y0, y1 = int(h * 0.02), int(h * 0.98)
+    if row_mode.startswith("Manual"):
+        y0, y1 = int(h * manual_rows[0] / 100.0), max(int(h * manual_rows[1] / 100.0), int(h * manual_rows[0] / 100.0) + 5)
+        note_rows = f"manual rows {manual_rows[0]}-{manual_rows[1]}%"
+    elif row_mode.startswith("Auto") and (h / float(w)) > 0.35:
+        cands = [(a0, a1) for (a0, a1) in _ink_bands(ink)
+                 if a1 - a0 >= max(15, int(0.02 * h)) and ink[a0:a1 + 1].any(axis=0).mean() >= 0.75]
+        if cands:
+            y0, y1 = cands[-1]
+            note_rows = "bottom rhythm strip (auto-detected)"
+    y1 = min(y1, h - 1)
+    sub_ink = ink[y0:y1 + 1]
+    cols = np.where(sub_ink.any(axis=0))[0]
+    if len(cols) < 20:
+        sub_ink = ink
+        y0, y1 = 0, h - 1
+        cols = np.where(sub_ink.any(axis=0))[0]
+    # skip the calibration pulse / lead label at the left (about 10 mm) and a thin margin at the right
+    x_trim = int(10 * pxmm) if pxmm else int(0.04 * w)
+    x0 = min(max(x_trim, int(cols.min())), int(cols.max()) - 10)
+    x1 = int(cols.max()) + 1
+    block = sub_ink[:, x0:x1]
+    band_h = block.shape[0]
+
+    ymid = np.full(block.shape[1], np.nan)
+    top = np.full(block.shape[1], np.nan)
+    bot = np.full(block.shape[1], np.nan)
+    for c in range(block.shape[1]):
+        ys = np.where(block[:, c])[0]
+        if len(ys) == 0 or len(ys) > 0.85 * band_h:     # empty column or a vertical frame line
+            continue
+        ymid[c], top[c], bot[c] = ys.mean(), ys.min(), ys.max()
+    if np.all(np.isnan(ymid)):
+        raise ValueError("No ECG trace could be found in the image.")
+    base = np.nanmedian(ymid)
+    val = np.where((base - top) >= (bot - base), base - top, -(bot - base))   # keep the tallest swing (R peaks)
+    for i in range(len(val)):
+        if np.isnan(val[i]):
+            val[i] = val[i - 1] if i > 0 else 0.0
+
+    width_px = x1 - x0
+    calibrated = False
+    duration = float(fallback_duration)
+    if pxmm:
+        d = width_px / (pxmm * float(paper_speed))
+        if 2.0 <= d <= 60.0:
+            duration, calibrated = d, True
+    if calibrated:
+        note = (f"Grid detected ({pxmm:.2f} px per mm) at {paper_speed} mm/s: the strip is {duration:.2f} s long "
+                f"({note_rows}). Heart rate is measured from the paper grid.")
+        label = f"grid-calibrated, {duration:.1f} s"
     else:
-        roi = img_arr[int(h * 0.02):int(h * 0.98), int(w * 0.01):int(w * 0.99)]
-    rh, rw = roi.shape
-    inverted = np.clip(np.percentile(roi, 92) - roi, 0, None)
-    trace_y = []
-    for col in range(rw):
-        col_vals = inverted[:, col]
-        mx = np.max(col_vals)
-        if mx > 15:
-            y_indices = np.where(col_vals >= 0.80 * mx)
-            trace_y.append(np.mean(y_indices))
-        else:
-            trace_y.append(trace_y[-1] if trace_y else rh / 2.0)
+        note = (f"No usable ECG grid was found, so the strip length was assumed to be {duration:.0f} s ({note_rows}). "
+                "Heart rate is only as accurate as this guess.")
+        label = f"duration assumed {duration:.0f} s"
 
-    raw_wave = (rh / 2.0) - np.array(trace_y)
-    p98 = np.percentile(np.abs(raw_wave - np.median(raw_wave)), 98) + 1e-6
-    raw_wave = ((raw_wave - np.median(raw_wave)) / p98) * 1.05
-    return np.interp(np.linspace(0, 1, int(duration_sec * target_fs)), np.linspace(0, 1, len(raw_wave)), raw_wave)
+    wave = val - np.median(val)
+    wave = (wave / (np.percentile(np.abs(wave), 98) + 1e-6)) * 1.05
+    signal = np.interp(np.linspace(0, 1, int(duration * target_fs)), np.linspace(0, 1, len(wave)), wave)
+    crop = Image.fromarray(rgb[y0:y1 + 1, x0:x1].astype(np.uint8))
+    return dict(signal=signal, duration=duration, calibrated=calibrated, px_per_mm=pxmm, crop=crop, note=note, label=label)
 
 
 # ----------------------------------------------------------------------------
@@ -218,6 +398,7 @@ def build_clinical_assessment(meas, y_pred, conf_mean, source_kind):
     hr = meas["mean_hr"]
     counts = {lbl: int(np.sum(y_pred == lbl)) for lbl in BEAT_CLASSES.values()}
     pvc, apb, lbbb, rbbb = counts[PVC_LABEL], counts[APB_LABEL], counts[LBBB_LABEL], counts[RBBB_LABEL]
+    paced = counts[PACED_LABEL]
     pct = lambda c: 100.0 * c / n if n else 0.0
 
     code_str = "".join(LABEL_TO_CODE.get(l, "N") for l in y_pred)
@@ -357,6 +538,19 @@ def build_clinical_assessment(meas, y_pred, conf_mean, source_kind):
             add(1, "Intermittent RBBB-type beats", f"{rbbb} of {n} beats ({rp:.0f}%) show RBBB morphology.",
                 follow=["Confirm on a standard 12-lead ECG; physician review."])
 
+    # ---- paced beats -----------------------------------------------------
+    if paced > 0:
+        dp = pct(paced)
+        if dp >= 50:
+            add(1, "Paced rhythm", f"{paced} of {n} beats ({dp:.0f}%) are triggered by a pacemaker.",
+                follow=["Keep your scheduled pacemaker (device) check-ups and carry your pacemaker ID card.",
+                        "Paced beats look wide and different on the ECG by design - this is expected with a pacemaker."],
+                life=["Tell every doctor and dentist that you have a pacemaker."],
+                warn=["Dizziness, fainting, a very slow pulse or hiccups that will not stop (possible pacemaker lead problem)."])
+        else:
+            add(1, "Intermittent paced beats", f"{paced} of {n} beats ({dp:.0f}%) appear to be pacemaker-triggered.",
+                follow=["Confirm the pacing pattern with your cardiology or device clinic."])
+
     # ---- irregular rhythm not explained by ectopy ---------------------
     ectopy_pct = pct(pvc + apb)
     irregular = (n >= 8 and meas["rr_cv"] > 0.20 and ectopy_pct < 10)
@@ -369,7 +563,7 @@ def build_clinical_assessment(meas, y_pred, conf_mean, source_kind):
     # ---- data-quality notes --------------------------------------------
     notes = []
     if source_kind == "image":
-        notes.append("Waveform was digitized from an image: timing and amplitude are approximate, so reliability is lower than with a digital recording.")
+        notes.append("Waveform was digitized from an image, so fine details can be lost and reliability is lower than with a digital recording.")
     if source_kind == "csv":
         notes.append("Sampling rate was taken from the value entered in the sidebar; a wrong value changes every interval.")
     if n < 10:
@@ -388,7 +582,9 @@ def build_clinical_assessment(meas, y_pred, conf_mean, source_kind):
 
     # ---- rhythm statements (machine style) ----------------------------
     statements = []
-    if irregular:
+    if paced and pct(paced) >= 50:
+        statements.append("PACED RHYTHM")
+    elif irregular:
         statements.append("IRREGULAR RHYTHM")
     elif hr and hr < 60:
         statements.append("SINUS BRADYCARDIA")
@@ -462,9 +658,10 @@ def build_beat_table(r_peaks, y_pred, X_patient, proba, fs, y_true=None):
         "Pre_RR_s": np.round(X_patient[:, 0], 3),
         "Post_RR_s": np.round(X_patient[:, 1], 3),
         "Inst_HR_bpm": np.round(60.0 / pre, 0).astype(int),
-        "R_Amplitude_mV": np.round(X_patient[:, 2], 3),
-        "QRS_PeakToPeak_mV": np.round(X_patient[:, 3], 3),
-        "Waveform_StdDev": np.round(X_patient[:, 4], 4),
+        "R_Amplitude_rel": np.round(X_patient[:, 2], 3),
+        "QRS_PeakToPeak_rel": np.round(X_patient[:, 3], 3),
+        "Waveform_StdDev_rel": np.round(X_patient[:, 4], 4),
+        "QRS_Width_s": np.round(X_patient[:, 8], 3),
         "Beat_Code": [LABEL_TO_CODE.get(l, "?") for l in y_pred],
         "Predicted_Class": y_pred,
         "Confidence_pct": np.round(proba.max(axis=1) * 100, 1),
@@ -583,7 +780,7 @@ def build_report_html(rid, hospital, patient, source_label, ts, meas, assess, co
 <h3>Beat Classification Summary</h3>{counts_df.to_html(index=False, border=0, classes="t")}
 <h3>Abnormal Beat Log (first 60)</h3>{abn_html}
 <div class="sig"><div>Technician: ______________________</div><div>Reviewing physician: ______________________</div></div>
-<div class="foot">Classifier: Random Forest trained on MIT-BIH Arrhythmia Database records; validation accuracy {model_acc * 100:.1f}%. This report is generated by an automated screening tool for educational and decision-support use. It is not a medical diagnosis and does not replace a 12-lead ECG or evaluation by a qualified doctor.</div>
+<div class="foot">Classifier: Random Forest trained on MIT-BIH Arrhythmia Database records; accuracy on unseen patients {model_acc * 100:.1f}%. This report is generated by an automated screening tool for educational and decision-support use. It is not a medical diagnosis and does not replace a 12-lead ECG or evaluation by a qualified doctor.</div>
 </body></html>"""
 
 
@@ -665,6 +862,8 @@ def plain_language(title):
         ("right bundle", "The electrical signal travels through the right side of your heart in a different way than usual (right bundle branch block pattern). This is often harmless."),
         ("rbbb", "Some beats show a different electrical pathway on the right side of the heart."),
         ("irregular r-r", "Your heartbeat timing was uneven. A doctor may want to monitor you for longer to find the cause."),
+        ("paced rhythm", "Your heartbeat is being set by a pacemaker. This is expected."),
+        ("paced beats", "Some of your heartbeats are triggered by a pacemaker."),
         ("normal sinus", "Your heart rhythm and rate look normal."),
     ]
     for key, text in rules:
@@ -702,7 +901,7 @@ def build_patient_report_html(rid, hospital, patient, ts, meas, assess, svg, phy
 <div class="big" style="background:{assess['color']}">{e(PATIENT_TRIAGE[assess['sev']])}</div>
 <div class="hrbox">Your average heart rate was <b>{hr}</b> beats per minute, {hr_txt}.</div>
 <h3>Your Heart Tracing (first 10 seconds)</h3>{svg}
-<p class="sm">Green letter N = normal beat. Red letters mark beats the computer flagged (V = early beat from lower chambers, A = early beat from upper chambers, L / R = bundle branch pattern).</p>
+<p class="sm">Green letter N = normal beat. Red letters mark beats the computer flagged (V = early beat from lower chambers, A = early beat from upper chambers, L / R = bundle branch pattern, P = pacemaker beat).</p>
 <h3>What We Found</h3><ul>{found}</ul>
 <h3>What You Should Do</h3><ul>{li(do_list)}</ul>
 <h3>Get Emergency Help Right Away If</h3><div class="red"><ul>{li(assess['warn'] or ['You have new chest pain, fainting or severe breathlessness.'])}</ul></div>
@@ -712,35 +911,256 @@ def build_patient_report_html(rid, hospital, patient, ts, meas, assess, svg, phy
 </body></html>"""
 
 
-@st.cache_resource
-def train_arrhythmia_model():
-    train_records = ["100", "106", "118", "119", "200", "208"]
-    X_all, y_all = [], []
-    for rec_id in train_records:
-        _, _, _, X, y = extract_mitbih_features(rec_id, max_samples=360 * 180)
-        X_all.append(X)
-        y_all.append(y)
-    X_all = np.vstack(X_all)
-    y_all = np.concatenate(y_all)
-    X_train, X_test, y_train, y_test = train_test_split(X_all, y_all, test_size=0.2, random_state=42, stratify=y_all)
-    clf = RandomForestClassifier(n_estimators=100, random_state=42)
-    clf.fit(X_train, y_train)
-    y_test_pred = clf.predict(X_test)
-    return clf, accuracy_score(y_test, y_test_pred), y_test, y_test_pred
+MODEL_FILE = "ecg_model_v2.joblib"
+MODEL_VERSION = "v2-26feat-48rec-360s"
+TRAIN_SECONDS = 360          # seconds of every record used for learning (lower = faster first start)
+NORMAL_CAP = 700             # max normal beats per record (stops "normal" dominating)
+
+# Patient-wise split (de Chazal DS1 / DS2 idea): the test patients are never used for the test model's learning.
+DS_TRAIN = ["101", "106", "108", "109", "112", "114", "115", "116", "118", "119", "122", "124",
+            "201", "203", "205", "207", "208", "209", "215", "220", "223", "230", "102", "107"]
+DS_TEST = ["100", "103", "105", "111", "113", "117", "121", "123", "200", "202", "210", "212",
+           "213", "214", "219", "221", "222", "228", "231", "232", "233", "234", "104", "217"]
+ALL_RECORDS = DS_TRAIN + DS_TEST
 
 
-model, model_acc, y_test, y_test_pred = train_arrhythmia_model()
+def _cap_normals(X, y, cap, rng):
+    is_n = (y == NORMAL_LABEL)
+    n_idx = np.where(is_n)[0]
+    if len(n_idx) > cap:
+        keep = np.sort(np.concatenate([rng.choice(n_idx, size=cap, replace=False), np.where(~is_n)[0]]))
+        return X[keep], y[keep]
+    return X, y
+
+
+def _new_forest():
+    return RandomForestClassifier(n_estimators=100, min_samples_leaf=3, max_depth=20, max_samples=0.5,
+                                  class_weight="balanced_subsample", n_jobs=-1, random_state=42)
+
+
+def train_bundle():
+    """Trains two forests: (1) on DS_TRAIN patients only, tested on different patients -> honest accuracy;
+    (2) on all 48 records -> the model that is actually used for predictions."""
+    rng = np.random.default_rng(42)
+    data, failed = {}, []
+
+    def load_one(rid):
+        try:
+            _, _, _, X, y = _extract_mitbih(rid, max_samples=360 * TRAIN_SECONDS)
+            return rid, ((X, y) if (y is not None and len(X) > 0) else None), False
+        except Exception:
+            return rid, None, True
+
+    try:
+        bar = st.progress(0.0, text="Downloading MIT-BIH records...")
+    except Exception:
+        bar = None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(load_one, r) for r in ALL_RECORDS]
+        for done, fut in enumerate(as_completed(futures), start=1):
+            rid, res, err = fut.result()
+            if err:
+                failed.append(rid)
+            elif res is not None:
+                data[rid] = res
+            if bar is not None:
+                bar.progress(done / len(ALL_RECORDS), text=f"Loaded {done} of {len(ALL_RECORDS)} records")
+    if bar is not None:
+        bar.progress(1.0, text="Training the classifier...")
+    if len(data) < 20:
+        raise RuntimeError(f"Only {len(data)} of 48 MIT-BIH records could be downloaded. Check the internet connection and run again.")
+
+    def stack(recs, cap=None):
+        Xs, ys = [], []
+        for r in recs:
+            if r in data:
+                X, y = data[r]
+                if cap:
+                    X, y = _cap_normals(X, y, cap, rng)
+                Xs.append(X)
+                ys.append(y)
+        return np.vstack(Xs), np.concatenate(ys)
+
+    X_tr, y_tr = stack(DS_TRAIN, NORMAL_CAP)
+    eval_clf = _new_forest().fit(X_tr, y_tr)
+    X_te, y_te = stack(DS_TEST)
+    y_pr = eval_clf.predict(X_te)
+
+    rows = []
+    for r in DS_TEST:
+        if r in data:
+            X, y = data[r]
+            p = eval_clf.predict(X)
+            ab = (y != NORMAL_LABEL)
+            rows.append({"Record": r, "Beats": int(len(y)), "Accuracy (%)": round(100.0 * float(np.mean(p == y)), 2),
+                         "Abnormal beats": int(ab.sum()),
+                         "Abnormal found (%)": round(100.0 * float(np.mean(p[ab] != NORMAL_LABEL)), 1) if ab.any() else np.nan})
+
+    X_all, y_all = stack(ALL_RECORDS, NORMAL_CAP)
+    final = _new_forest().fit(X_all, y_all)
+    if bar is not None:
+        bar.empty()
+    return dict(version=MODEL_VERSION, model=final, acc=float(accuracy_score(y_te, y_pr)), y_test=y_te, y_pred=y_pr,
+                per_record=pd.DataFrame(rows), n_loaded=len(data), failed=failed, train_seconds=TRAIN_SECONDS)
+
+
+@st.cache_resource(show_spinner="Preparing the classifier. First run trains on 48 MIT-BIH records and can take several minutes...")
+def get_model_bundle():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), MODEL_FILE)
+    if os.path.exists(path):
+        try:
+            bundle = joblib.load(path)
+            if bundle.get("version") == MODEL_VERSION:
+                return bundle
+        except Exception:
+            pass
+    bundle = train_bundle()
+    try:
+        joblib.dump(bundle, path, compress=3)
+    except Exception:
+        pass
+    return bundle
+
+
+# ----------------------------------------------------------------------------
+# VALIDATION AGAINST AN ORIGINAL READING
+# ----------------------------------------------------------------------------
+def label_to_class(x):
+    x0 = str(x).strip()
+    if x0 in SYMBOL_MAP:
+        return BEAT_CLASSES[SYMBOL_MAP[x0]]
+    if x0 in BEAT_CLASSES.values():
+        return x0
+    low = x0.lower()
+    for key, code in [("normal", "N"), ("pvc", "V"), ("ventric", "V"), ("apb", "A"), ("apc", "A"), ("atrial", "A"),
+                      ("lbbb", "L"), ("left", "L"), ("rbbb", "R"), ("right", "R"), ("pace", "P")]:
+        if key in low:
+            return BEAT_CLASSES[code]
+    return None
+
+
+def load_reference_annotations(df, fs_in):
+    cols = {str(c).lower().strip(): c for c in df.columns}
+    tcol = next((cols[k] for k in ("time_s", "time (sec)", "time (s)", "time", "seconds", "sec", "t") if k in cols), None)
+    scol = next((cols[k] for k in ("sample", "samples", "sample_no", "index") if k in cols), None)
+    lcol = next((cols[k] for k in ("label", "symbol", "class", "annotation", "type", "beat", "beat_code", "ground_truth_annotation") if k in cols), None)
+    if lcol is None and len(df.columns) == 2:
+        tcol, lcol = df.columns[0], df.columns[1]
+    if lcol is None or (tcol is None and scol is None):
+        return None, None, 0, "Could not find the columns. The file needs a time column (Time_s) or a Sample column, and a Label column (N, V, A, L, R or /)."
+    raw_t = pd.to_numeric(df[tcol if tcol is not None else scol], errors="coerce")
+    times = (raw_t / (1.0 if tcol is not None else float(fs_in))).values
+    labels = df[lcol].map(label_to_class)
+    ok = (raw_t.notna() & labels.notna()).values
+    order = np.argsort(times[ok])
+    return times[ok][order], labels.values[ok][order], int((~ok).sum()), None
+
+
+def match_to_reference(pred_t, ref_t, tol=0.15):
+    pred_t = np.asarray(pred_t, dtype=float)
+    pairs, used = [], set()
+    for ri, t in enumerate(ref_t):
+        j = int(np.searchsorted(pred_t, t))
+        cands = [k for k in (j - 1, j) if 0 <= k < len(pred_t)]
+        if not cands:
+            continue
+        k = min(cands, key=lambda q: abs(pred_t[q] - t))
+        if abs(pred_t[k] - t) <= tol and k not in used:
+            used.add(k)
+            pairs.append((ri, k))
+    return pairs
+
+
+def _show_agreement(ref_labels, pred_labels):
+    ref_labels, pred_labels = np.asarray(ref_labels), np.asarray(pred_labels)
+    agree = 100.0 * float(np.mean(ref_labels == pred_labels))
+    ref_ab, pred_ab = ref_labels != NORMAL_LABEL, pred_labels != NORMAL_LABEL
+    sens = 100.0 * float(np.mean(pred_ab[ref_ab])) if ref_ab.any() else None
+    prec = 100.0 * float(np.mean(ref_ab[pred_ab])) if pred_ab.any() else None
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Agreement with original", f"{agree:.1f}%")
+    a2.metric("Beats compared", f"{len(ref_labels)}")
+    a3.metric("Abnormal beats caught", "n/a" if sens is None else f"{sens:.1f}%", help="Of the beats the original reading marks abnormal, the share the system also marked abnormal.")
+    a4.metric("Abnormal calls correct", "n/a" if prec is None else f"{prec:.1f}%", help="Of the beats the system marked abnormal, the share the original reading also marks abnormal.")
+    cm = pd.crosstab(pd.Series(ref_labels, name="Original reading"), pd.Series(pred_labels, name="System result"))
+    st.markdown("**Confusion table** (rows = original reading, columns = system result)")
+    st.dataframe(cm, use_container_width=True)
+    labs = sorted(set(ref_labels) | set(pred_labels))
+    with st.expander("Per-class precision / recall"):
+        st.dataframe(pd.DataFrame(classification_report(ref_labels, pred_labels, labels=labs, output_dict=True, zero_division=0)).transpose().round(3), use_container_width=True)
+    return np.where(ref_labels != pred_labels)[0]
+
+
+def render_validation(y_pred, r_peaks, fs, y_true, meas):
+    st.subheader("Validation Against Original Reading")
+    times = np.asarray(r_peaks) / fs
+    if y_true is not None:
+        st.caption("This record comes with cardiologist annotations, so every beat is compared with them automatically. "
+                   "Note: the live model also learned from the first 15 minutes of every MIT-BIH record, so this number is optimistic. "
+                   "The honest figure is in the Model Evaluation tab, or upload a recording the model has never seen.")
+        mism = _show_agreement(y_true, y_pred)
+        if len(mism):
+            with st.expander(f"Beats where the system disagrees ({len(mism)})"):
+                st.dataframe(pd.DataFrame({"Time (sec)": np.round(times[mism], 2), "Original reading": np.asarray(y_true)[mism],
+                                           "System result": np.asarray(y_pred)[mism]}).head(200), use_container_width=True, hide_index=True)
+    with st.expander("Compare with your own original reading (beat labels file / heart rate)", expanded=(y_true is None)):
+        st.caption("Upload the original beat labels as CSV with a Time_s (or Sample) column and a Label column (N, V, A, L, R or / for paced). "
+                   "Time must be measured from the start of the signal you analysed.")
+        ref_file = st.file_uploader("Original beat labels (CSV)", type=["csv"], key="ref_labels_csv")
+        c1, c2, c3 = st.columns(3)
+        ref_fs = c1.number_input("Reference sampling rate (Hz, if it has a Sample column)", min_value=1, max_value=5000, value=360)
+        offset = c2.number_input("Time offset (s) between reference and signal", value=0.0, step=0.1)
+        tol = c3.number_input("Matching tolerance (s)", min_value=0.05, max_value=0.5, value=0.15, step=0.05)
+        ref_hr = st.number_input("Original reading: heart rate in BPM (0 = not available)", min_value=0, max_value=300, value=0)
+        if ref_hr > 0:
+            diff = meas["mean_hr"] - int(ref_hr)
+            h1, h2 = st.columns(2)
+            h1.metric("System heart rate vs original", f"{meas['mean_hr']} vs {int(ref_hr)} BPM", f"{diff:+d} BPM", delta_color="off")
+            if abs(diff) <= 5:
+                h2.success("Heart rate matches the original reading (within 5 BPM).")
+            else:
+                h2.warning("Heart rate differs by more than 5 BPM. Check the sampling rate and the strip duration.")
+        if ref_file is not None:
+            try:
+                ref_df = pd.read_csv(ref_file)
+            except Exception:
+                st.error("Could not read that file as CSV.")
+                return
+            ref_t, ref_l, skipped, err = load_reference_annotations(ref_df, ref_fs)
+            if err:
+                st.error(err)
+            elif len(ref_t) == 0:
+                st.error("No usable labelled beats were found in that file.")
+            else:
+                pairs = match_to_reference(times, ref_t - offset, tol)
+                if not pairs:
+                    st.warning("No system beat lines up with the reference beats. Check the time offset and sampling rate.")
+                else:
+                    ri = np.array([p[0] for p in pairs])
+                    pi = np.array([p[1] for p in pairs])
+                    q1, q2, q3 = st.columns(3)
+                    q1.metric("Reference beats matched", f"{len(pairs)} / {len(ref_t)}", f"{100.0 * len(pairs) / len(ref_t):.0f}% found", delta_color="off")
+                    q2.metric("Extra beats found by system", f"{len(times) - len(pairs)}")
+                    q3.metric("Labels skipped in file", f"{skipped}")
+                    _show_agreement(ref_l[ri], np.asarray(y_pred)[pi])
+
+
+bundle = get_model_bundle()
+model, model_acc, y_test, y_test_pred = bundle["model"], bundle["acc"], bundle["y_test"], bundle["y_pred"]
 
 # ----------------------------------------------------------------------------
 # SIDEBAR
 # ----------------------------------------------------------------------------
+PATIENT_RECORDS = ["100","101","102","103","104","105","106","107","108","109","111","112","113","114","115","116","117","118","119","121","122","123","124","200","201","202","203","205","207","208","209","210","212","213","214","215","217","219","220","221","222","223","228","230","231","232","233","234"]
 st.sidebar.header("Patient ID (required to start)")
-p_id = st.sidebar.text_input("Enter Patient ID / MRN:", "", help="Monitoring starts only after a Patient ID is entered.")
-patient_ready = bool(p_id.strip())
+p_id_sel = st.sidebar.selectbox("Select Patient ID / Record No.:", ["-- Select --"] + PATIENT_RECORDS, help="Monitoring starts only after a Patient ID is selected.")
+patient_ready = p_id_sel != "-- Select --"
+p_id = p_id_sel if patient_ready else ""
 
 st.sidebar.header("1. Choose ECG Input Source")
 input_mode = st.sidebar.radio("Select Data Source:", ["MIT-BIH Online Dataset", "Offline CSV File Upload", "ECG Graph Image Upload"])
-st.sidebar.success(f"Model Validation Accuracy: **{model_acc * 100:.1f}%**")
+st.sidebar.success(f"Accuracy on unseen patients: **{model_acc * 100:.1f}%**")
+st.sidebar.caption("Measured on records the test model never saw during learning.")
 
 
 @st.cache_data
@@ -758,8 +1178,8 @@ p_age = st.sidebar.number_input("Age (years):", min_value=0, max_value=120, valu
 p_sex = st.sidebar.selectbox("Sex:", ["Not specified", "Male", "Female", "Other"])
 p_doc = st.sidebar.text_input("Referring physician:", "")
 p_email = st.sidebar.text_input("Patient email (optional):", "")
-reviewer = st.sidebar.text_input("Reviewing physician (shown on patient copy):", "")
-remarks = st.sidebar.text_area("Doctor's remarks for the patient (optional):", "")
+reviewer = ""
+remarks = ""
 
 patient = {
     "Patient name": p_name.strip() or "Not provided",
@@ -785,7 +1205,7 @@ with tab1:
     """)
 
     if not patient_ready:
-        st.warning("Monitor on STANDBY. Enter the Patient ID in the sidebar to start the ECG analysis.")
+        st.warning("Monitor on STANDBY. Select the Patient ID in the sidebar to start the ECG analysis.")
 
     fs = 360
     cleaned_ecg, r_peaks, X_patient, y_true = None, None, None, None
@@ -793,7 +1213,7 @@ with tab1:
     source_label, source_kind = "", "mitbih"
 
     if input_mode == "MIT-BIH Online Dataset":
-        selected_record = st.sidebar.selectbox("Select Patient Record:", ["100","101","102","103","104","105","106","107","108","109","111","112","113","114","115","116","117","118","119","121","122","123","124","200","201","202","203","205","207","208","209","210","212","213","214","215","217","219","220","221","222","223","228","230","231","232","233","234"])
+        selected_record = p_id
         duration_sec = st.sidebar.slider("Signal Duration (seconds):", 10, 60, 25)
         if patient_ready:
             cleaned_ecg, fs, r_peaks, X_patient, y_true = extract_mitbih_features(selected_record, max_samples=duration_sec * 360)
@@ -809,8 +1229,11 @@ with tab1:
             numeric_cols = df_csv.select_dtypes(include=[np.number]).columns.tolist()
             if numeric_cols:
                 ecg_col = st.sidebar.selectbox("Select ECG Signal Column:", numeric_cols)
-                cleaned_ecg, r_peaks, X_patient = analyze_custom_signal(df_csv[ecg_col].dropna().values, fs=fs)
-                source_label = f"Offline CSV - {uploaded_csv.name} (column {ecg_col}, {fs} Hz)"
+                csv_fs_in = fs
+                raw_csv = df_csv[ecg_col].dropna().values.astype(float)
+                cleaned_ecg, r_peaks, X_patient = analyze_custom_signal(resample_to_360(raw_csv, csv_fs_in), fs=360)
+                fs = 360
+                source_label = f"Offline CSV - {uploaded_csv.name} (column {ecg_col}, {csv_fs_in} Hz resampled to 360 Hz)"
                 source_kind = "csv"
                 data_ready = True
             else:
@@ -820,19 +1243,31 @@ with tab1:
 
     elif "Image" in input_mode:
         uploaded_img = st.file_uploader("Upload ECG Strip Image (PNG/JPG):", type=["png", "jpg", "jpeg"])
-        img_duration = st.sidebar.slider("Estimated Strip Duration (seconds):", 5, 30, 10)
+        paper_speed = st.sidebar.selectbox("Paper speed (mm/s):", [25, 50], help="25 mm/s is the standard ECG paper speed.")
+        row_mode = st.sidebar.selectbox("Row to analyse:", ["Auto (bottom rhythm strip)", "Whole image", "Manual rows"])
+        man_rows = (60, 80)
+        if row_mode == "Manual rows":
+            man_rows = st.sidebar.slider("Rows to analyse (% of image height):", 0, 100, (60, 80))
+        img_duration = st.sidebar.slider("Strip length if no grid is detected (seconds):", 5, 30, 10)
         if uploaded_img is not None and patient_ready:
-            st.image(uploaded_img, caption="Uploaded ECG Strip Image", use_container_width=True)
-            raw_sig = digitize_ecg_image(uploaded_img, duration_sec=img_duration, target_fs=fs)
-            cleaned_ecg, r_peaks, X_patient = analyze_custom_signal(raw_sig, fs=fs)
-            source_label = f"ECG image - {uploaded_img.name} (digitized, {img_duration} s assumed)"
+            img_bytes = uploaded_img.getvalue()
+            st.image(img_bytes, caption="Uploaded ECG Image", use_container_width=True)
+            try:
+                dig = digitize_ecg_image(io.BytesIO(img_bytes), paper_speed, row_mode, man_rows, img_duration, fs)
+            except Exception as ex:
+                st.error(f"Could not read the ECG trace from this image: {ex}")
+                st.stop()
+            st.image(dig["crop"], caption="Strip being analysed - check that it is the row you want", use_container_width=True)
+            st.info(dig["note"])
+            cleaned_ecg, r_peaks, X_patient = analyze_custom_signal(dig["signal"], fs=fs)
+            source_label = f"ECG image - {uploaded_img.name} ({dig['label']})"
             source_kind = "image"
             data_ready = True
         elif patient_ready:
             st.info("Upload a clear ECG graph image (PNG/JPG) above to digitize and detect arrhythmias.")
 
     if not data_ready:
-        status_txt = "NO PATIENT - ENTER ID" if not patient_ready else "WAITING FOR SIGNAL"
+        status_txt = "NO PATIENT - SELECT ID" if not patient_ready else "WAITING FOR SIGNAL"
         render_html(f"""
         <div style="background:#475569;color:#fff;padding:12px 20px;border-radius:8px;font-size:18px;font-weight:bold;letter-spacing:0.5px;margin-bottom:10px;">
           STANDBY: {status_txt} - NO ECG DATA BEING ANALYSED
@@ -842,7 +1277,7 @@ with tab1:
         z1.metric("Average Heart Rate", "0 BPM")
         z2.metric("Normal Beats (N)", "0 beats")
         z3.metric("Abnormal Beats", "0 beats")
-        z4.metric("Classifier Accuracy", f"{model_acc * 100:.1f}%")
+        z4.metric("Unseen-Patient Accuracy", f"{model_acc * 100:.1f}%")
 
         components.html(STANDBY_MONITOR_HTML.replace("__STATUS__", status_txt), height=450)
 
@@ -877,6 +1312,9 @@ with tab1:
         anomaly_count = int(np.sum(anomalies_mask))
         normal_count = n_beats - anomaly_count
         assess = build_clinical_assessment(meas, y_pred, conf_mean, source_kind)
+        sqi_label, sqi_note = signal_quality(r_peaks, fs, X_patient)
+        if sqi_note:
+            assess["notes"].append(sqi_note)
         avg_hr = meas["mean_hr"]
 
         ts = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
@@ -905,7 +1343,7 @@ with tab1:
         c1.metric("Average Heart Rate", f"{avg_hr} BPM")
         c2.metric("Normal Beats (N)", f"{normal_count} beats")
         c3.metric("Abnormal Beats", f"{anomaly_count} beats")
-        c4.metric("Classifier Accuracy", f"{model_acc * 100:.1f}%")
+        c4.metric("Unseen-Patient Accuracy", f"{model_acc * 100:.1f}%")
 
         # ---------------- animated monitor ----------------
         wav_b64 = base64.b64encode(generate_ecg_audio(r_peaks, y_pred, len(cleaned_ecg), ecg_fs=fs)).decode("utf-8")
@@ -983,6 +1421,7 @@ with tab1:
         k3.metric("Ectopic Burden", f"{assess['abn_pct']:.1f}%")
         k4.metric("PVC Burden", f"{assess['pvc_pct']:.1f}%")
         k5.metric("Avg Confidence", f"{conf_mean:.0f}%")
+        st.caption(f"Signal quality: {sqi_label}")
 
         st.subheader("Machine Interpretation")
         render_html(f"""
@@ -1040,6 +1479,8 @@ with tab1:
         with st.expander("Full beat-by-beat table"):
             st.dataframe(beat_df, use_container_width=True, hide_index=True)
 
+        render_validation(y_pred, r_peaks, fs, y_true, meas)
+
         # ---------------- exports ----------------
         st.subheader("Reports & Export")
         summary_df = build_summary_df(rid, hospital_name, patient, source_label, ts, meas, assess, n_beats, anomaly_count)
@@ -1056,7 +1497,7 @@ with tab1:
         st.caption("Open the HTML report in a browser and use Print > Save as PDF for a hospital-style PDF copy.")
 
         st.subheader("Patient Copy (plain-language report)")
-        st.caption("Written in simple words for the patient. Add the doctor's name and remarks in the sidebar before downloading.")
+        st.caption("Written in simple words for the patient. Print it and the doctor can sign and write remarks by hand.")
         patient_html = build_patient_report_html(rid, hospital_name, patient, ts, meas, assess, svg, reviewer, remarks)
         pcol1, pcol2 = st.columns([1, 2])
         pcol1.download_button("Download Patient Copy (HTML)", data=patient_html.encode("utf-8"),
@@ -1074,16 +1515,24 @@ with tab1:
         st.caption("Automated screening aid for educational use. It is not a medical diagnosis; a qualified physician must confirm all findings.")
 
 with tab2:
+    st.info(f"Honest test: the evaluation model learned from {len(DS_TRAIN)} patients and was tested on {len(DS_TEST)} DIFFERENT patients "
+            f"({len(y_test):,} beats), giving {model_acc * 100:.1f}% accuracy. The model used on the Live ECG Monitor is retrained on all 48 records.")
     st.subheader("1. Basis of Classification: ECG Feature Importance")
-    fi_df = pd.DataFrame({"ECG Feature": FEATURE_NAMES, "Importance (%)": np.round(model.feature_importances_ * 100, 2)}).sort_values("Importance (%)", ascending=True)
+    imp = model.feature_importances_
+    grouped = list(imp[:len(FEATURE_NAMES) - 1]) + [float(np.sum(imp[len(FEATURE_NAMES) - 1:]))]
+    fi_df = pd.DataFrame({"ECG Feature": FEATURE_NAMES, "Importance (%)": np.round(np.array(grouped) * 100, 2)}).sort_values("Importance (%)", ascending=True)
     fig_fi = px.bar(fi_df, x="Importance (%)", y="ECG Feature", orientation="h", text="Importance (%)", color="Importance (%)", color_continuous_scale="Teal")
-    fig_fi.update_layout(height=320, showlegend=False)
+    fig_fi.update_layout(height=420, showlegend=False)
     st.plotly_chart(fig_fi, use_container_width=True)
 
-    st.subheader("2. Confusion Matrix (MIT-BIH Test Split)")
-    labels_sorted = sorted(list(set(y_test)))
+    st.subheader("2. Confusion Matrix (unseen test patients)")
+    labels_sorted = sorted(set(y_test) | set(y_test_pred))
     cm = confusion_matrix(y_test, y_test_pred, labels=labels_sorted)
     st.plotly_chart(px.imshow(cm, text_auto=True, x=labels_sorted, y=labels_sorted, color_continuous_scale="Blues"), use_container_width=True)
 
     st.subheader("3. Classification Report (Precision, Recall, F1-Score)")
-    st.dataframe(pd.DataFrame(classification_report(y_test, y_test_pred, output_dict=True)).transpose().round(3), use_container_width=True)
+    st.dataframe(pd.DataFrame(classification_report(y_test, y_test_pred, output_dict=True, zero_division=0)).transpose().round(3), use_container_width=True)
+
+    st.subheader("4. Accuracy on Each Unseen Test Record")
+    st.dataframe(bundle["per_record"], use_container_width=True, hide_index=True)
+    st.caption(f"Records loaded: {bundle['n_loaded']} of 48 | first {bundle['train_seconds']} s of each record used | failed downloads: {', '.join(bundle['failed']) or 'none'}")
