@@ -282,8 +282,113 @@ def _ink_bands(ink, gap=3):
     return bands
 
 
+def _measure_twelve_lead(ink_full, pxmm, paper_speed, gain, rhythm_top, h, w):
+    """Reads the standard 12-lead layout (I aVR V1 V4 / II aVL V2 V5 / III aVF V3 V6 + rhythm strip):
+    QRS/P/T axis from leads I and aVF, and RV5 / SV1 amplitudes. Returns None if the layout is not found."""
+    px_s, px_mV = pxmm * paper_speed, pxmm * gain
+    ink = ink_full.copy()
+    ink[:int(0.04 * h)] = False                       # frame line / header text at the very top
+    bottom = rhythm_top - 4
+    if bottom < 12 * pxmm * 3:
+        return None
+    prof = np.convolve(ink[:bottom].sum(axis=1).astype(float), np.ones(5) / 5, mode="same")
+    pk, _ = find_peaks(prof, height=0.35 * prof.max(), distance=int(25 * pxmm))
+    if len(pk) != 3:
+        return None
+    base_y = [int(v) for v in pk]
+    sp = int(np.median(np.diff(base_y)))
+
+    # lead-column starts from the calibration pulses (short flat tops about `gain` mm above each baseline)
+    cands = []
+    for b in base_y:
+        for dy in range(int(-(gain + 2.5) * pxmm), int(-(gain - 2.5) * pxmm) + 1):
+            yy = b + dy
+            if yy < 1 or yy + 2 > h:
+                continue
+            m = ink_full[yy - 1:yy + 2].any(axis=0)
+            st0 = None
+            for x, v in enumerate(np.append(m, False)):
+                if v and st0 is None:
+                    st0 = x
+                if (not v) and st0 is not None:
+                    if 1.2 * pxmm <= x - st0 <= 4.5 * pxmm:
+                        cands.append(st0)
+                    st0 = None
+    cands = np.array(sorted(set(cands)))
+    starts, exact = None, False
+    if len(cands):
+        x0, best = int(cands.min()), None
+        for pitch in range(int(55 * pxmm), int(80 * pxmm)):
+            sc = sum(1 for k in (1, 2, 3) if np.any(np.abs(cands - (x0 + k * pitch)) <= 6))
+            if best is None or sc > best[0]:
+                best = (sc, pitch)
+        if best and best[0] >= 2:
+            starts, exact = [x0 + k * best[1] for k in range(4)] + [w], True
+    if starts is None:
+        cols = np.where(ink[:bottom].any(axis=0))[0]
+        x0 = int(cols.min())
+        starts = [int(x0 + k * (w - x0) / 4.0) for k in range(5)]
+
+    def trace_arrays(y0, y1):
+        y0, y1 = max(0, y0), min(h - 1, y1)
+        sub = ink[y0:y1 + 1]
+        n = sub.shape[1]
+        top, bot, mid = (np.full(n, np.nan) for _ in range(3))
+        for c in range(n):
+            ys = np.where(sub[:, c])[0]
+            if len(ys) == 0 or len(ys) > 0.9 * sub.shape[0]:
+                continue
+            top[c], bot[c], mid[c] = ys.min() + y0, ys.max() + y0, ys.mean() + y0
+        return top, bot, mid
+
+    arr = [trace_arrays(b - sp // 2, min(b + sp // 2, bottom)) for b in base_y]
+
+    def lead(r, c):
+        top, bot, mid = arr[r]
+        xa, xb = int(starts[c] + 14 * pxmm), int(starts[c + 1] - 1.5 * pxmm)
+        if xb - xa < 30:
+            return None
+        ext = np.nan_to_num(bot - top)[xa:xb]
+        if ext.size == 0 or ext.max() < 1.0 * pxmm:
+            return None
+        base = np.nanmedian(mid[xa:xb])
+        pks, _ = find_peaks(ext, height=0.45 * ext.max(), distance=int(0.35 * px_s))
+        R, S, P_, T_ = [], [], [], []
+        for p in pks:
+            xr = xa + int(p)
+            if xr - 0.30 * px_s < xa or xr + 0.15 * px_s > xb:
+                continue
+            wq = slice(int(xr - 0.07 * px_s), int(xr + 0.07 * px_s) + 1)
+            R.append(max(np.nanmax(base - top[wq]), 0.0))
+            S.append(max(np.nanmax(bot[wq] - base), 0.0))
+            for lst, sl in ((P_, slice(int(xr - 0.24 * px_s), int(xr - 0.09 * px_s))),
+                            (T_, slice(int(xr + 0.11 * px_s), min(int(xr + 0.42 * px_s), xb)))):
+                d = base - mid[sl]
+                d = d[np.isfinite(d)]
+                if len(d):
+                    lst.append(d[np.argmax(np.abs(d))])
+        if not R:
+            return None
+        med = lambda v: float(np.median(v)) if len(v) else None
+        return {"R": med(R), "S": med(S), "net": med(R) - med(S), "P": med(P_), "T": med(T_)}
+
+    I, aVF, V1, V5 = lead(0, 0), lead(2, 1), lead(0, 2), lead(1, 3)
+
+    def axis(key, min_mV):
+        if I is None or aVF is None or I[key] is None or aVF[key] is None:
+            return None
+        x, y = I[key] / px_mV, aVF[key] / px_mV
+        if np.hypot(x, y) < min_mV:
+            return None
+        return float(np.degrees(np.arctan2(2.0 / np.sqrt(3.0) * y, x)))
+
+    return {"qrs_axis": axis("net", 0.10), "p_axis": axis("P", 0.06), "t_axis": axis("T", 0.10),
+            "rv5": None if V5 is None else V5["R"] / px_mV, "sv1": None if V1 is None else V1["S"] / px_mV,
+            "column_starts_from_pulses": exact}
+
+
 def digitize_ecg_image(img_file, paper_speed=25, row_mode="Auto (bottom rhythm strip)", manual_rows=(60, 80),
-                       fallback_duration=10, target_fs=360):
+                       fallback_duration=10, target_fs=360, gain=10):
     """Turns an ECG picture into a signal. If the paper grid is visible, time is measured from the grid
     (paper speed), so the heart rate no longer depends on a guessed duration."""
     img = Image.open(img_file).convert("RGB")
@@ -296,6 +401,7 @@ def digitize_ecg_image(img_file, paper_speed=25, row_mode="Auto (bottom rhythm s
 
     # ---- choose the rows (the strip) to read
     note_rows = "whole image"
+    twelve = None
     y0, y1 = int(h * 0.02), int(h * 0.98)
     if row_mode.startswith("Manual"):
         y0, y1 = int(h * manual_rows[0] / 100.0), max(int(h * manual_rows[1] / 100.0), int(h * manual_rows[0] / 100.0) + 5)
@@ -306,6 +412,11 @@ def digitize_ecg_image(img_file, paper_speed=25, row_mode="Auto (bottom rhythm s
         if cands:
             y0, y1 = cands[-1]
             note_rows = "bottom rhythm strip (auto-detected)"
+            if pxmm and len(cands) >= 2:
+                try:
+                    twelve = _measure_twelve_lead(ink, pxmm, float(paper_speed), float(gain), y0, h, w)
+                except Exception:
+                    twelve = None
     y1 = min(y1, h - 1)
     sub_ink = ink[y0:y1 + 1]
     cols = np.where(sub_ink.any(axis=0))[0]
@@ -356,7 +467,7 @@ def digitize_ecg_image(img_file, paper_speed=25, row_mode="Auto (bottom rhythm s
     wave = (wave / (np.percentile(np.abs(wave), 98) + 1e-6)) * 1.05
     signal = np.interp(np.linspace(0, 1, int(duration * target_fs)), np.linspace(0, 1, len(wave)), wave)
     crop = Image.fromarray(rgb[y0:y1 + 1, x0:x1].astype(np.uint8))
-    return dict(signal=signal, duration=duration, calibrated=calibrated, px_per_mm=pxmm, crop=crop, note=note, label=label)
+    return dict(signal=signal, duration=duration, calibrated=calibrated, px_per_mm=pxmm, crop=crop, note=note, label=label, twelve=twelve)
 
 
 # ----------------------------------------------------------------------------
@@ -634,6 +745,82 @@ def build_clinical_assessment(meas, y_pred, conf_mean, source_kind):
                 notes=notes, counts=counts, pvc_pct=pct(pvc), abn_pct=pct(n - counts[NORMAL_LABEL]))
 
 
+def compute_intervals(cleaned_ecg, r_peaks, fs, normal_mask, mean_rr_s):
+    """P, PR, QRS, QT, QTc and T durations (ms) from the wave boundaries found by neurokit2.
+    Median over normal beats (all beats if there are too few). Returns None for anything it cannot measure."""
+    out = {"p_dur": None, "pr": None, "qrs": None, "qt": None, "qtc": None, "t_dur": None}
+    peaks = np.asarray(r_peaks, dtype=int)
+    idx = np.where(np.asarray(normal_mask))[0]
+    if len(idx) < 3:
+        idx = np.arange(len(peaks))
+    if len(idx) < 3:
+        return out
+    waves = None
+    for method in ("dwt", "cwt"):
+        try:
+            _, w = nk.ecg_delineate(cleaned_ecg, peaks, sampling_rate=fs, method=method)
+            if w:
+                waves = w
+                break
+        except Exception:
+            continue
+    if waves is None:
+        return out
+
+    def arr(key):
+        v = waves.get(key)
+        if v is None or len(v) != len(peaks):
+            return None
+        return np.array(v, dtype=float)
+
+    def med(a, b, lo, hi):
+        if a is None or b is None:
+            return None
+        d = (b[idx] - a[idx]) / fs * 1000.0
+        d = d[np.isfinite(d) & (d >= lo) & (d <= hi)]
+        return float(np.median(d)) if len(d) >= 3 else None
+
+    p_on, p_off = arr("ECG_P_Onsets"), arr("ECG_P_Offsets")
+    q_on, q_off = arr("ECG_R_Onsets"), arr("ECG_R_Offsets")
+    t_on, t_off = arr("ECG_T_Onsets"), arr("ECG_T_Offsets")
+    out["p_dur"] = med(p_on, p_off, 40, 200)
+    out["pr"] = med(p_on, q_on, 80, 350)
+    out["qrs"] = med(q_on, q_off, 50, 200)
+    out["qt"] = med(q_on, t_off, 250, 650)
+    out["t_dur"] = med(t_on, t_off, 80, 400)
+    if out["qt"] is not None and mean_rr_s and mean_rr_s > 0:
+        out["qtc"] = out["qt"] / float(np.sqrt(mean_rr_s))      # Bazett
+    return out
+
+
+def interval_lines(meas, iv):
+    f = lambda v: "n/a" if v is None else f"{v:.0f} ms"
+
+    def ax(key):
+        if key not in iv:
+            return "needs 12 leads"
+        return "n/a (wave too small)" if iv[key] is None else f"{iv[key]:.0f} deg"
+
+    if "rv5" in iv:
+        if iv["rv5"] is not None and iv.get("sv1") is not None:
+            rv, rs = f"{iv['rv5']:.2f}/{iv['sv1']:.2f} mV", f"{iv['rv5'] + iv['sv1']:.2f} mV"
+        else:
+            rv = rs = "n/a"
+    else:
+        rv = rs = "needs 12 leads"
+    return [("Heart Rate", f"{meas['mean_hr']} bpm"), ("P Duration", f(iv["p_dur"])), ("QRS Duration", f(iv["qrs"])),
+            ("T Duration", f(iv["t_dur"])), ("PR Interval", f(iv["pr"])), ("QT Interval", f(iv["qt"])),
+            ("QTc Interval", f(iv["qtc"])), ("P Axis", ax("p_axis")), ("QRS Axis", ax("qrs_axis")), ("T Axis", ax("t_axis")),
+            ("RV5/SV1", rv), ("RV5+SV1", rs)]
+
+
+def conclusion_lines(assess):
+    fix = lambda t: t.capitalize().replace(" ecg", " ECG").replace("pvc", "PVC").replace("bbb", "BBB")
+    lines = [fix(x) for x in assess["statements"]]
+    lines.append({"NORMAL ECG": "Normal ECG", "BORDERLINE ECG": "Borderline ECG", "ABNORMAL ECG": "Abnormal ECG"}[assess["overall"]])
+    return lines
+
+
 def measurement_rows(meas, n, abn):
     return [
         ("Ventricular rate (mean)", f"{meas['mean_hr']} BPM", "60 - 100 BPM"),
@@ -673,7 +860,7 @@ def build_beat_table(r_peaks, y_pred, X_patient, proba, fs, y_true=None):
     return df
 
 
-def build_summary_df(rid, hospital, patient, source_label, ts, meas, assess, n, abn):
+def build_summary_df(rid, hospital, patient, source_label, ts, meas, assess, n, abn, intervals=None):
     rows = []
 
     def row(sec, p, v):
@@ -687,6 +874,11 @@ def build_summary_df(rid, hospital, patient, source_label, ts, meas, assess, n, 
         row("Patient", k, v)
     for name, val, ref in measurement_rows(meas, n, abn):
         row("Measurements", name, f"{val} (ref {ref})")
+    if intervals is not None:
+        for name, val in interval_lines(meas, intervals):
+            row("Machine-style report", name, val)
+        for i, c in enumerate(conclusion_lines(assess), 1):
+            row("Machine-style report", f"Conclusion {i}", c)
     row("Interpretation", "Overall", assess["overall"])
     row("Interpretation", "Triage", assess["triage"])
     for s in assess["statements"]:
@@ -753,7 +945,7 @@ th{background:#e2e8f0;} .t td{font-size:12px;}
 """
 
 
-def build_report_html(rid, hospital, patient, source_label, ts, meas, assess, counts_df, abn_df, svg, model_acc, n, abn):
+def build_report_html(rid, hospital, patient, source_label, ts, meas, assess, counts_df, abn_df, svg, model_acc, n, abn, intervals=None):
     e = html.escape
     li = lambda items: "".join(f"<li>{e(i)}</li>" for i in items) or "<li>None</li>"
     pt = "".join(f"<tr><th>{e(k)}</th><td>{e(str(v))}</td></tr>" for k, v in patient.items())
@@ -762,6 +954,13 @@ def build_report_html(rid, hospital, patient, source_label, ts, meas, assess, co
     imm = f"<h3>Immediate Precautions</h3><div class='warn'><ul>{li(assess['immediate'])}</ul></div>" if assess["immediate"] else ""
     notes = f"<h3>Data-Quality Notes</h3><ul>{li(assess['notes'])}</ul>" if assess["notes"] else ""
     abn_html = abn_df.head(60).to_html(index=False, border=0, classes="t") if len(abn_df) else "<p>No abnormal beats detected.</p>"
+    iv_html = ""
+    if intervals is not None:
+        cells = "".join(f"<tr><th>{e(a)}</th><td>{e(b)}</td></tr>" for a, b in interval_lines(meas, intervals))
+        concl = "".join(f"<li>{e(c)}</li>" for c in conclusion_lines(assess))
+        iv_html = (f"<h3>Machine-Style Interval Report</h3><table>{cells}</table><p><b>Conclusion</b></p><ol>{concl}</ol>"
+                   "<p class='sm'>Intervals are estimated from a single lead (median of normal beats; QTc by Bazett). "
+                   "Axes and RV5/SV1 appear only for a 12-lead picture.</p>")
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>ECG Report {e(rid)}</title><style>{REPORT_CSS}</style></head><body>
 <div class="hdr"><h1>{e(hospital.upper())}</h1><h2>Department of Cardiac Diagnostics - Automated ECG Analysis Report</h2></div>
 <h3>Patient &amp; Study Details</h3>
@@ -770,6 +969,7 @@ def build_report_html(rid, hospital, patient, source_label, ts, meas, assess, co
 <div class="tri" style="background:{assess['color']}">{e(assess['triage'])}</div>
 <h3>Rhythm Strip</h3>{svg}
 <h3>Measurements</h3><table><tr><th>Parameter</th><th>Value</th><th>Reference</th></tr>{ms}</table>
+{iv_html}
 <h3>Machine Interpretation</h3><div class="interp">{"<br>".join(e(s) for s in assess['statements'])}<br><b>OVERALL: {e(assess['overall'])}</b><br>*** AUTOMATED INTERPRETATION - UNCONFIRMED - REQUIRES PHYSICIAN REVIEW ***</div>
 <h3>Findings</h3><table><tr><th>Severity</th><th>Finding</th><th>Detail</th></tr>{fd}</table>
 {imm}
@@ -1091,7 +1291,7 @@ def _show_agreement(ref_labels, pred_labels):
     return np.where(ref_labels != pred_labels)[0]
 
 
-def render_validation(y_pred, r_peaks, fs, y_true, meas):
+def render_validation(y_pred, r_peaks, fs, y_true, meas, intervals=None):
     st.subheader("Validation Against Original Reading")
     times = np.asarray(r_peaks) / fs
     if y_true is not None:
@@ -1120,6 +1320,66 @@ def render_validation(y_pred, r_peaks, fs, y_true, meas):
                 h2.success("Heart rate matches the original reading (within 5 BPM).")
             else:
                 h2.warning("Heart rate differs by more than 5 BPM. Check the sampling rate and the strip duration.")
+        st.markdown("**Original machine printout** (type the values printed on the report; leave 0 if not printed)")
+        oc = st.columns(6)
+        o_vals = {
+            "P duration": oc[0].number_input("P duration (ms)", min_value=0, max_value=500, value=0),
+            "PR interval": oc[1].number_input("PR interval (ms)", min_value=0, max_value=600, value=0),
+            "QRS duration": oc[2].number_input("QRS duration (ms)", min_value=0, max_value=400, value=0),
+            "T duration": oc[3].number_input("T duration (ms)", min_value=0, max_value=600, value=0),
+            "QT interval": oc[4].number_input("QT interval (ms)", min_value=0, max_value=900, value=0),
+            "QTc interval": oc[5].number_input("QTc interval (ms)", min_value=0, max_value=900, value=0),
+        }
+        ac = st.columns(5)
+        o_ax = {
+            "P axis": ac[0].number_input("P axis (deg, 0 = not printed)", min_value=-180.0, max_value=180.0, value=0.0, step=0.1),
+            "QRS axis": ac[1].number_input("QRS axis (deg, 0 = not printed)", min_value=-180.0, max_value=180.0, value=0.0, step=0.1),
+            "T axis": ac[2].number_input("T axis (deg, 0 = not printed)", min_value=-180.0, max_value=180.0, value=0.0, step=0.1),
+        }
+        o_rv5 = ac[3].number_input("RV5 (mV, 0 = not printed)", min_value=0.0, max_value=10.0, value=0.0, step=0.01)
+        o_sv1 = ac[4].number_input("SV1 (mV, 0 = not printed)", min_value=0.0, max_value=10.0, value=0.0, step=0.01)
+        o_concl = st.text_input("Original conclusion (optional)", "")
+        if intervals is not None and (ref_hr > 0 or any(v > 0 for v in o_vals.values()) or any(v != 0 for v in o_ax.values()) or o_rv5 > 0 or o_sv1 > 0):
+            sys_map = {"P duration": intervals["p_dur"], "PR interval": intervals["pr"], "QRS duration": intervals["qrs"],
+                       "T duration": intervals["t_dur"], "QT interval": intervals["qt"], "QTc interval": intervals["qtc"]}
+            rows = []
+            if ref_hr > 0:
+                d = meas["mean_hr"] - int(ref_hr)
+                rows.append({"Parameter": "Heart rate (bpm)", "System": meas["mean_hr"], "Original": int(ref_hr), "Difference": d,
+                             "Match": "YES" if abs(d) <= 5 else "NO"})
+            for name, orig in o_vals.items():
+                if orig > 0:
+                    sv = sys_map[name]
+                    if sv is None:
+                        rows.append({"Parameter": name + " (ms)", "System": "not measured", "Original": int(orig), "Difference": "-", "Match": "-"})
+                    else:
+                        d = sv - orig
+                        rows.append({"Parameter": name + " (ms)", "System": round(sv), "Original": int(orig), "Difference": round(d),
+                                     "Match": "YES" if abs(d) <= max(20, 0.15 * orig) else "NO"})
+            for name, key in (("P axis", "p_axis"), ("QRS axis", "qrs_axis"), ("T axis", "t_axis")):
+                orig = o_ax[name]
+                if orig != 0:
+                    sv = intervals.get(key)
+                    if sv is None:
+                        rows.append({"Parameter": name + " (deg)", "System": "not measured", "Original": round(orig, 1), "Difference": "-", "Match": "-"})
+                    else:
+                        d = (sv - orig + 180.0) % 360.0 - 180.0
+                        rows.append({"Parameter": name + " (deg)", "System": round(sv), "Original": round(orig, 1), "Difference": round(d),
+                                     "Match": "YES" if abs(d) <= 20 else "NO"})
+            for name, key, orig in (("RV5 (mV)", "rv5", o_rv5), ("SV1 (mV)", "sv1", o_sv1)):
+                if orig > 0:
+                    sv = intervals.get(key)
+                    if sv is None:
+                        rows.append({"Parameter": name, "System": "not measured", "Original": orig, "Difference": "-", "Match": "-"})
+                    else:
+                        d = sv - orig
+                        rows.append({"Parameter": name, "System": round(sv, 2), "Original": orig, "Difference": round(d, 2),
+                                     "Match": "YES" if abs(d) <= max(0.2, 0.15 * orig) else "NO"})
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.caption("Match = heart rate within 5 BPM, intervals within 20 ms or 15%, axes within 20 degrees, RV5/SV1 within 0.2 mV or 15%. "
+                       "All of these are approximate when read from a picture.")
+        if o_concl.strip():
+            st.markdown(f"**Original conclusion:** {o_concl.strip()}")
         if ref_file is not None:
             try:
                 ref_df = pd.read_csv(ref_file)
@@ -1209,6 +1469,7 @@ with tab1:
 
     fs = 360
     cleaned_ecg, r_peaks, X_patient, y_true = None, None, None, None
+    twelve_lead = None
     data_ready = False
     source_label, source_kind = "", "mitbih"
 
@@ -1244,6 +1505,7 @@ with tab1:
     elif "Image" in input_mode:
         uploaded_img = st.file_uploader("Upload ECG Strip Image (PNG/JPG):", type=["png", "jpg", "jpeg"])
         paper_speed = st.sidebar.selectbox("Paper speed (mm/s):", [25, 50], help="25 mm/s is the standard ECG paper speed.")
+        gain = st.sidebar.selectbox("Gain (mm/mV):", [10, 20, 5], help="10 mm/mV is standard (printed at the bottom of most ECGs).")
         row_mode = st.sidebar.selectbox("Row to analyse:", ["Auto (bottom rhythm strip)", "Whole image", "Manual rows"])
         man_rows = (60, 80)
         if row_mode == "Manual rows":
@@ -1253,12 +1515,13 @@ with tab1:
             img_bytes = uploaded_img.getvalue()
             st.image(img_bytes, caption="Uploaded ECG Image", use_container_width=True)
             try:
-                dig = digitize_ecg_image(io.BytesIO(img_bytes), paper_speed, row_mode, man_rows, img_duration, fs)
+                dig = digitize_ecg_image(io.BytesIO(img_bytes), paper_speed, row_mode, man_rows, img_duration, fs, gain)
             except Exception as ex:
                 st.error(f"Could not read the ECG trace from this image: {ex}")
                 st.stop()
             st.image(dig["crop"], caption="Strip being analysed - check that it is the row you want", use_container_width=True)
             st.info(dig["note"])
+            twelve_lead = dig.get("twelve")
             cleaned_ecg, r_peaks, X_patient = analyze_custom_signal(dig["signal"], fs=fs)
             source_label = f"ECG image - {uploaded_img.name} ({dig['label']})"
             source_kind = "image"
@@ -1315,6 +1578,10 @@ with tab1:
         sqi_label, sqi_note = signal_quality(r_peaks, fs, X_patient)
         if sqi_note:
             assess["notes"].append(sqi_note)
+        mean_rr_s = meas["mean_rr_ms"] / 1000.0
+        intervals = compute_intervals(cleaned_ecg, r_peaks, fs, y_pred == NORMAL_LABEL, mean_rr_s)
+        if twelve_lead:
+            intervals.update(twelve_lead)
         avg_hr = meas["mean_hr"]
 
         ts = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
@@ -1423,6 +1690,23 @@ with tab1:
         k5.metric("Avg Confidence", f"{conf_mean:.0f}%")
         st.caption(f"Signal quality: {sqi_label}")
 
+        st.subheader("Machine-Style Interval Report")
+        iv_lines = interval_lines(meas, intervals)
+        iv_left = "<br>".join(f"{e(a)}: {e(b)}" for a, b in iv_lines[:6])
+        iv_mid = "<br>".join(f"{e(a)}: {e(b)}" for a, b in iv_lines[6:])
+        iv_concl = "<br>".join(f"{i}. {e(c)}" for i, c in enumerate(conclusion_lines(assess), 1))
+        render_html(f"""
+        <div style="border:1px solid #94a3b8;border-radius:6px;padding:12px 20px;background:#f8fafc;color:#0f172a;font-size:15px;line-height:1.7;display:flex;gap:48px;flex-wrap:wrap;">
+          <div>{iv_left}</div>
+          <div>{iv_mid}</div>
+          <div><b>Conclusion</b><br>{iv_concl}</div>
+        </div>
+        """)
+        st.caption("Intervals are estimated from this single lead (median of normal beats, QTc by Bazett)"
+                   + (" and from a picture, so treat them as approximate. " if source_kind == "image" else ". ")
+                   + ("Axes and RV5/SV1 are read from the 12 lead traces in the picture and are approximate (a P axis is shown only when the P waves are large enough to measure)."
+                      if twelve_lead else "Axes and RV5/SV1 need a 12-lead picture."))
+
         st.subheader("Machine Interpretation")
         render_html(f"""
         <div style="background:#f8fafc;border:1px solid #cbd5e1;border-left:8px solid {assess['color']};padding:12px 18px;font-family:'Courier New',monospace;color:#0f172a;font-size:15px;border-radius:6px;">
@@ -1479,13 +1763,13 @@ with tab1:
         with st.expander("Full beat-by-beat table"):
             st.dataframe(beat_df, use_container_width=True, hide_index=True)
 
-        render_validation(y_pred, r_peaks, fs, y_true, meas)
+        render_validation(y_pred, r_peaks, fs, y_true, meas, intervals)
 
         # ---------------- exports ----------------
         st.subheader("Reports & Export")
-        summary_df = build_summary_df(rid, hospital_name, patient, source_label, ts, meas, assess, n_beats, anomaly_count)
+        summary_df = build_summary_df(rid, hospital_name, patient, source_label, ts, meas, assess, n_beats, anomaly_count, intervals)
         svg = build_strip_svg(cleaned_ecg, r_peaks, y_pred, fs)
-        report_html = build_report_html(rid, hospital_name, patient, source_label, ts, meas, assess, counts_df, abn_view, svg, model_acc, n_beats, anomaly_count)
+        report_html = build_report_html(rid, hospital_name, patient, source_label, ts, meas, assess, counts_df, abn_view, svg, model_acc, n_beats, anomaly_count, intervals)
 
         d1, d2, d3 = st.columns(3)
         d1.download_button("Download Beat-by-Beat CSV", data=beat_df.to_csv(index=False).encode("utf-8-sig"),
